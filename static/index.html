@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TechStore Security</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React 18 + ReactDOM -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+  <!-- Babel para usar JSX directamente en el navegador -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  </style>
+</head>
+<body class="bg-gray-50">
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, createContext, useContext } = React;
+
+    // ============================================================
+    // API helper
+    // ============================================================
+    const apiCall = async (path, options = {}) => {
+      const token = localStorage.getItem('access_token');
+      const headers = { 'Content-Type': 'application/json', ...options.headers };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch(path, { ...options, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw { status: res.status, data };
+      return data;
+    };
+
+    // ============================================================
+    // Auth Context
+    // ============================================================
+    const AuthContext = createContext();
+
+    function AuthProvider({ children }) {
+      const [user, setUser] = useState(null);
+      const [loading, setLoading] = useState(true);
+
+      useEffect(() => {
+        const token = localStorage.getItem('access_token');
+        const stored = localStorage.getItem('user');
+        if (token && stored) setUser(JSON.parse(stored));
+        setLoading(false);
+      }, []);
+
+      const login = (token, userData) => {
+        localStorage.setItem('access_token', token);
+        localStorage.setItem('user', JSON.stringify(userData));
+        setUser(userData);
+      };
+
+      const refreshUser = (userData) => {
+        localStorage.setItem('user', JSON.stringify(userData));
+        setUser(userData);
+      };
+
+      const logout = () => {
+        localStorage.clear();
+        setUser(null);
+      };
+
+      const hasRole = (...roles) => {
+        if (!user) return false;
+        return roles.some(r => user.roles?.includes(r));
+      };
+
+      return (
+        <AuthContext.Provider value={{ user, loading, login, logout, refreshUser, hasRole }}>
+          {children}
+        </AuthContext.Provider>
+      );
+    }
+    const useAuth = () => useContext(AuthContext);
+
+    // ============================================================
+    // Login
+    // ============================================================
+    function Login({ onMfaRequired }) {
+      const [email, setEmail] = useState('');
+      const [password, setPassword] = useState('');
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+      const { login } = useAuth();
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        setError(''); setLoading(true);
+        try {
+          const data = await apiCall('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({ email, password })
+          });
+          if (data.mfa_required) {
+            onMfaRequired(data.mfa_token, email);
+          } else {
+            login(data.access_token, data.usuario);
+          }
+        } catch (err) {
+          let msg = err.data?.error || 'Error al iniciar sesión';
+          if (err.data?.intentos_restantes !== undefined) {
+            msg += ` (${err.data.intentos_restantes} intento(s) restante(s))`;
+          }
+          if (err.data?.segundos_restantes) {
+            msg += `. Se desbloquea en ${Math.ceil(err.data.segundos_restantes / 60)} min.`;
+          }
+          setError(msg);
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-indigo-50 to-indigo-200 px-4">
+          <div className="max-w-md w-full bg-white rounded-2xl shadow-xl p-8">
+            <h1 className="text-3xl font-bold text-indigo-700 text-center">TechStore</h1>
+            <p className="text-gray-500 text-center mt-1 mb-8">Sistema de gestión de inventario</p>
+            <form onSubmit={handleSubmit} className="space-y-5">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Email</label>
+                <input type="email" required value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="tucorreo@test.com"
+                  className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent" autoFocus />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Contraseña</label>
+                <input type="password" required value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+              </div>
+              {error && <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">{error}</div>}
+              <button type="submit" disabled={loading}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium py-2.5 rounded-lg transition">
+                {loading ? 'Verificando...' : 'Iniciar sesión'}
+              </button>
+            </form>
+            <div className="mt-6 pt-6 border-t text-center text-xs text-gray-500">
+              Cuentas: juan, maria, carlos, ana @test.com — Password123!
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================
+    // MFA Verify
+    // ============================================================
+    function MfaVerify({ mfaToken, email, onCancel }) {
+      const [code, setCode] = useState('');
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+      const { login } = useAuth();
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        setError(''); setLoading(true);
+        try {
+          const data = await apiCall('/api/auth/mfa/verify', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${mfaToken}` },
+            body: JSON.stringify({ code })
+          });
+          login(data.access_token, data.usuario);
+        } catch (err) {
+          let msg = err.data?.error || 'Error verificando código';
+          if (err.data?.intentos_restantes !== undefined) {
+            msg += ` (${err.data.intentos_restantes} intento(s) restante(s))`;
+          }
+          setError(msg);
+          setCode('');
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-indigo-50 to-indigo-200 px-4">
+          <div className="max-w-md w-full bg-white rounded-2xl shadow-xl p-8">
+            <div className="text-center mb-6">
+              <div className="text-4xl mb-2">🔐</div>
+              <h2 className="text-2xl font-bold text-gray-900">Verificación en dos pasos</h2>
+              <p className="text-gray-500 text-sm mt-2">Ingresa el código de 6 dígitos de tu app autenticadora</p>
+              <p className="text-gray-400 text-xs mt-1">{email}</p>
+            </div>
+            <form onSubmit={handleSubmit} className="space-y-5">
+              <input type="text" required maxLength="6" pattern="[0-9]{6}"
+                value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+                placeholder="000000"
+                className="w-full text-center text-3xl font-mono tracking-widest py-4 border-2 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                autoFocus />
+              {error && <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">{error}</div>}
+              <button type="submit" disabled={loading || code.length !== 6}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium py-2.5 rounded-lg">
+                {loading ? 'Verificando...' : 'Verificar'}
+              </button>
+              <button type="button" onClick={onCancel}
+                className="w-full text-sm text-gray-500 hover:text-gray-700">
+                Cancelar
+              </button>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================
+    // Layout (header con menú)
+    // ============================================================
+    function Layout({ children, page, setPage }) {
+      const { user, logout, hasRole } = useAuth();
+      const linkClass = (p) =>
+        `px-3 py-2 rounded-md text-sm font-medium transition ${
+          page === p ? 'bg-indigo-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+        }`;
+
+      return (
+        <div className="min-h-screen">
+          <nav className="bg-white border-b shadow-sm">
+            <div className="max-w-7xl mx-auto px-4 flex justify-between items-center h-16">
+              <div className="flex items-center gap-8">
+                <h1 className="text-xl font-bold text-indigo-700">TechStore</h1>
+                <div className="flex gap-2">
+                  <button onClick={() => setPage('dashboard')} className={linkClass('dashboard')}>Dashboard</button>
+                  <button onClick={() => setPage('productos')} className={linkClass('productos')}>Productos</button>
+                  {hasRole('Administrador') && (
+                    <button onClick={() => setPage('admin')} className={linkClass('admin')}>Admin</button>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-4">
+                <div className="text-sm text-right">
+                  <div className="font-medium">{user?.nombre_completo}</div>
+                  <div className="text-xs text-gray-500">
+                    {user?.roles?.join(', ') || 'Sin rol'} · {user?.tienda || 'Sin tienda'}
+                  </div>
+                </div>
+                <button onClick={logout}
+                  className="px-3 py-2 text-sm font-medium text-red-600 hover:bg-red-50 rounded-md">
+                  Salir
+                </button>
+              </div>
+            </div>
+          </nav>
+          <main className="max-w-7xl mx-auto px-4 py-8">{children}</main>
+        </div>
+      );
+    }
+
+    // ============================================================
+    // Dashboard
+    // ============================================================
+    function Dashboard({ setPage }) {
+      const { user, hasRole } = useAuth();
+      return (
+        <div>
+          <h2 className="text-3xl font-bold text-gray-900">Bienvenido, {user?.nombre_completo}</h2>
+          <p className="text-gray-500 mt-1">Resumen de tu cuenta y permisos</p>
+
+          <div className="grid md:grid-cols-3 gap-4 mt-6">
+            <div className="bg-white rounded-lg shadow p-5">
+              <div className="text-xs uppercase text-gray-500 font-semibold">Roles asignados</div>
+              <div className="mt-2 flex flex-wrap gap-1">
+                {user?.roles?.length ? user.roles.map(r => (
+                  <span key={r} className="bg-indigo-100 text-indigo-700 px-2 py-1 rounded text-sm">{r}</span>
+                )) : <span className="text-gray-400 text-sm">Sin roles</span>}
+              </div>
+            </div>
+            <div className="bg-white rounded-lg shadow p-5">
+              <div className="text-xs uppercase text-gray-500 font-semibold">Tienda asignada</div>
+              <div className="mt-2 text-lg font-medium">{user?.tienda || 'Sin asignar'}</div>
+            </div>
+            <div className="bg-white rounded-lg shadow p-5">
+              <div className="text-xs uppercase text-gray-500 font-semibold">Autenticación MFA</div>
+              <div className="mt-2 flex items-center gap-2">
+                {user?.mfa_habilitado ? (
+                  <span className="text-green-600 font-medium">✓ Activado</span>
+                ) : (
+                  <button onClick={() => setPage('mfa-setup')}
+                    className="text-indigo-600 hover:text-indigo-800 text-sm font-medium underline">
+                    Activar MFA
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-8">
+            <h3 className="text-lg font-semibold mb-3">Permisos según tu rol</h3>
+            <div className="bg-white rounded-lg shadow overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">Acción</th>
+                    <th className="px-4 py-3 text-center font-medium text-gray-600">Permitido</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  <Permiso label="Ver productos" allowed={true} />
+                  <Permiso label="Crear productos (en mi tienda, no premium si soy Empleado)"
+                    allowed={hasRole('Empleado','Gerente','Administrador')} />
+                  <Permiso label="Actualizar stock"
+                    allowed={hasRole('Empleado','Gerente','Administrador')} />
+                  <Permiso label="Editar productos completos (no premium si soy Gerente)"
+                    allowed={hasRole('Gerente','Administrador')} />
+                  <Permiso label="Eliminar productos (no premium si soy Gerente)"
+                    allowed={hasRole('Gerente','Administrador')} />
+                  <Permiso label="Gestionar usuarios y roles" allowed={hasRole('Administrador')} />
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function Permiso({ label, allowed }) {
+      return (
+        <tr>
+          <td className="px-4 py-3">{label}</td>
+          <td className="px-4 py-3 text-center">
+            {allowed ? <span className="text-green-600">✓</span> : <span className="text-red-500">✗</span>}
+          </td>
+        </tr>
+      );
+    }
+
+    // ============================================================
+    // Productos
+    // ============================================================
+    function Productos() {
+      const [productos, setProductos] = useState([]);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState('');
+      const [showForm, setShowForm] = useState(false);
+      const [editing, setEditing] = useState(null);
+      const { hasRole, user } = useAuth();
+
+      const canCreate = hasRole('Empleado','Gerente','Administrador');
+      const canEdit = hasRole('Gerente','Administrador');
+      const canDelete = hasRole('Gerente','Administrador');
+      const canStock = hasRole('Empleado','Gerente','Administrador');
+
+      const cargar = async () => {
+        setLoading(true); setError('');
+        try {
+          const data = await apiCall('/api/productos');
+          setProductos(data.productos || []);
+        } catch (err) {
+          setError(err.data?.error || 'Error cargando productos');
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      useEffect(() => { cargar(); }, []);
+
+      const eliminar = async (id) => {
+        if (!confirm('¿Eliminar este producto?')) return;
+        try {
+          await apiCall(`/api/productos/${id}`, { method: 'DELETE' });
+          cargar();
+        } catch (err) {
+          alert(`Error: ${err.data?.detalle || err.data?.error}`);
+        }
+      };
+
+      const cambiarStock = async (id) => {
+        const valor = prompt('Nuevo stock:');
+        if (valor === null) return;
+        const stock = parseInt(valor);
+        if (isNaN(stock) || stock < 0) return alert('Stock inválido');
+        try {
+          await apiCall(`/api/productos/${id}/stock`, {
+            method: 'PATCH',
+            body: JSON.stringify({ stock })
+          });
+          cargar();
+        } catch (err) {
+          alert(`Error: ${err.data?.detalle || err.data?.error}`);
+        }
+      };
+
+      return (
+        <div>
+          <div className="flex justify-between items-center mb-6">
+            <div>
+              <h2 className="text-3xl font-bold">Productos</h2>
+              <p className="text-gray-500 mt-1">{productos.length} productos en el sistema</p>
+            </div>
+            {canCreate && (
+              <button onClick={() => { setEditing(null); setShowForm(true); }}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-medium">
+                + Crear producto
+              </button>
+            )}
+          </div>
+
+          {error && <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded mb-4">{error}</div>}
+
+          {loading ? (
+            <p>Cargando...</p>
+          ) : (
+            <div className="bg-white rounded-lg shadow overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">Producto</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">Precio</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">Stock</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">Tienda</th>
+                    <th className="px-4 py-3 text-center font-medium text-gray-600">Premium</th>
+                    <th className="px-4 py-3 text-right font-medium text-gray-600">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {productos.map(p => (
+                    <tr key={p.id} className="hover:bg-gray-50">
+                      <td className="px-4 py-3 font-medium">{p.nombre}</td>
+                      <td className="px-4 py-3">S/ {p.precio.toFixed(2)}</td>
+                      <td className="px-4 py-3">{p.stock}</td>
+                      <td className="px-4 py-3 text-gray-600">{p.tienda}</td>
+                      <td className="px-4 py-3 text-center">
+                        {p.es_premium && <span className="bg-amber-100 text-amber-700 text-xs px-2 py-1 rounded">★ Premium</span>}
+                      </td>
+                      <td className="px-4 py-3 text-right space-x-2">
+                        {canStock && (
+                          <button onClick={() => cambiarStock(p.id)} className="text-indigo-600 hover:underline text-xs">Stock</button>
+                        )}
+                        {canEdit && (
+                          <button onClick={() => { setEditing(p); setShowForm(true); }} className="text-blue-600 hover:underline text-xs">Editar</button>
+                        )}
+                        {canDelete && (
+                          <button onClick={() => eliminar(p.id)} className="text-red-600 hover:underline text-xs">Eliminar</button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {productos.length === 0 && (
+                    <tr><td colSpan="6" className="px-4 py-8 text-center text-gray-400">Sin productos</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {showForm && (
+            <ProductoForm
+              producto={editing}
+              userTiendaId={user?.tienda_id}
+              isGerente={hasRole('Gerente','Administrador')}
+              onClose={() => setShowForm(false)}
+              onSaved={() => { setShowForm(false); cargar(); }}
+            />
+          )}
+        </div>
+      );
+    }
+
+    function ProductoForm({ producto, userTiendaId, isGerente, onClose, onSaved }) {
+      const [form, setForm] = useState({
+        nombre: producto?.nombre || '',
+        precio: producto?.precio || '',
+        stock: producto?.stock || 0,
+        es_premium: producto?.es_premium || false,
+        tienda_id: producto?.tienda_id || userTiendaId || 1,
+        descripcion: producto?.descripcion || '',
+      });
+      const [error, setError] = useState('');
+      const [saving, setSaving] = useState(false);
+
+      const submit = async (e) => {
+        e.preventDefault();
+        setError(''); setSaving(true);
+        try {
+          if (producto) {
+            await apiCall(`/api/productos/${producto.id}`, {
+              method: 'PUT',
+              body: JSON.stringify({
+                nombre: form.nombre,
+                precio: parseFloat(form.precio),
+                descripcion: form.descripcion,
+                es_premium: form.es_premium,
+              })
+            });
+          } else {
+            await apiCall('/api/productos', {
+              method: 'POST',
+              body: JSON.stringify({
+                ...form,
+                precio: parseFloat(form.precio),
+                stock: parseInt(form.stock),
+              })
+            });
+          }
+          onSaved();
+        } catch (err) {
+          setError(err.data?.detalle || err.data?.error || 'Error guardando');
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-6">
+            <h3 className="text-xl font-bold mb-4">{producto ? 'Editar' : 'Crear'} producto</h3>
+            <form onSubmit={submit} className="space-y-3">
+              <div>
+                <label className="block text-sm font-medium mb-1">Nombre</label>
+                <input required value={form.nombre} onChange={e => setForm({...form, nombre: e.target.value})}
+                  className="w-full px-3 py-2 border rounded" />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-sm font-medium mb-1">Precio</label>
+                  <input required type="number" step="0.01" value={form.precio}
+                    onChange={e => setForm({...form, precio: e.target.value})}
+                    className="w-full px-3 py-2 border rounded" />
+                </div>
+                {!producto && (
+                  <div>
+                    <label className="block text-sm font-medium mb-1">Stock</label>
+                    <input type="number" value={form.stock}
+                      onChange={e => setForm({...form, stock: e.target.value})}
+                      className="w-full px-3 py-2 border rounded" />
+                  </div>
+                )}
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Descripción</label>
+                <textarea value={form.descripcion}
+                  onChange={e => setForm({...form, descripcion: e.target.value})}
+                  className="w-full px-3 py-2 border rounded" rows="2" />
+              </div>
+              {!producto && (
+                <div>
+                  <label className="block text-sm font-medium mb-1">Tienda ID</label>
+                  <input type="number" value={form.tienda_id}
+                    onChange={e => setForm({...form, tienda_id: parseInt(e.target.value)})}
+                    className="w-full px-3 py-2 border rounded" />
+                  <p className="text-xs text-gray-500 mt-1">Tu tienda: {userTiendaId || 'sin asignar'}</p>
+                </div>
+              )}
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={form.es_premium}
+                  onChange={e => setForm({...form, es_premium: e.target.checked})} />
+                <span className="text-sm">Producto premium</span>
+              </label>
+              {error && <div className="p-2 bg-red-50 border border-red-200 text-red-700 text-sm rounded">{error}</div>}
+              <div className="flex gap-2 pt-2">
+                <button type="button" onClick={onClose} className="flex-1 px-3 py-2 border rounded">Cancelar</button>
+                <button type="submit" disabled={saving} className="flex-1 px-3 py-2 bg-indigo-600 text-white rounded disabled:opacity-50">
+                  {saving ? 'Guardando...' : 'Guardar'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================
+    // Admin (gestión de usuarios y roles)
+    // ============================================================
+    function Admin() {
+      const [usuarios, setUsuarios] = useState([]);
+      const [roles, setRoles] = useState([]);
+      const [error, setError] = useState('');
+
+      const cargar = async () => {
+        try {
+          const [u, r] = await Promise.all([
+            apiCall('/api/admin/usuarios'),
+            apiCall('/api/admin/roles')
+          ]);
+          setUsuarios(u.usuarios || []);
+          setRoles(r.roles || []);
+        } catch (err) {
+          setError(err.data?.error || 'Error cargando');
+        }
+      };
+
+      useEffect(() => { cargar(); }, []);
+
+      const asignar = async (usuarioId, rolNombre) => {
+        try {
+          await apiCall(`/api/admin/usuarios/${usuarioId}/roles`, {
+            method: 'POST',
+            body: JSON.stringify({ rol: rolNombre })
+          });
+          cargar();
+        } catch (err) {
+          alert(`Error: ${err.data?.error}`);
+        }
+      };
+
+      const quitar = async (usuarioId, rolNombre) => {
+        const rol = roles.find(r => r.nombre === rolNombre);
+        if (!rol) return;
+        if (!confirm(`¿Quitar rol "${rolNombre}"?`)) return;
+        try {
+          await apiCall(`/api/admin/usuarios/${usuarioId}/roles/${rol.id}`, { method: 'DELETE' });
+          cargar();
+        } catch (err) {
+          alert(`Error: ${err.data?.error}`);
+        }
+      };
+
+      return (
+        <div>
+          <h2 className="text-3xl font-bold mb-6">Administración de usuarios</h2>
+          {error && <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded mb-4">{error}</div>}
+
+          <div className="bg-white rounded-lg shadow overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-gray-50">
+                <tr>
+                  <th className="px-4 py-3 text-left font-medium text-gray-600">Usuario</th>
+                  <th className="px-4 py-3 text-left font-medium text-gray-600">Tienda</th>
+                  <th className="px-4 py-3 text-left font-medium text-gray-600">Roles asignados</th>
+                  <th className="px-4 py-3 text-left font-medium text-gray-600">Asignar rol</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {usuarios.map(u => (
+                  <tr key={u.id} className="hover:bg-gray-50">
+                    <td className="px-4 py-3">
+                      <div className="font-medium">{u.nombre_completo}</div>
+                      <div className="text-xs text-gray-500">{u.email}</div>
+                    </td>
+                    <td className="px-4 py-3 text-gray-600">{u.tienda || '—'}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex flex-wrap gap-1">
+                        {u.roles?.length ? u.roles.map(r => (
+                          <span key={r} className="bg-indigo-100 text-indigo-700 px-2 py-1 rounded text-xs flex items-center gap-1">
+                            {r}
+                            <button onClick={() => quitar(u.id, r)} className="text-red-600 hover:text-red-800 ml-1 font-bold">×</button>
+                          </span>
+                        )) : <span className="text-gray-400 text-xs">Sin roles</span>}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <select onChange={(e) => { if (e.target.value) { asignar(u.id, e.target.value); e.target.value = ''; } }}
+                        className="text-sm border rounded px-2 py-1">
+                        <option value="">+ Asignar...</option>
+                        {roles.filter(r => !u.roles?.includes(r.nombre)).map(r => (
+                          <option key={r.id} value={r.nombre}>{r.nombre}</option>
+                        ))}
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================
+    // MFA Setup
+    // ============================================================
+    function MfaSetup({ onComplete }) {
+      const [step, setStep] = useState(1);
+      const [data, setData] = useState(null);
+      const [code, setCode] = useState('');
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+      const { user, refreshUser } = useAuth();
+
+      const generar = async () => {
+        setLoading(true); setError('');
+        try {
+          const r = await apiCall('/api/auth/mfa/setup', { method: 'POST' });
+          setData(r); setStep(2);
+        } catch (err) {
+          setError(err.data?.error || 'Error generando MFA');
+        } finally { setLoading(false); }
+      };
+
+      const activar = async () => {
+        setLoading(true); setError('');
+        try {
+          await apiCall('/api/auth/mfa/enable', {
+            method: 'POST',
+            body: JSON.stringify({ code })
+          });
+          refreshUser({ ...user, mfa_habilitado: true });
+          setStep(3);
+        } catch (err) {
+          setError(err.data?.error || 'Código inválido');
+        } finally { setLoading(false); }
+      };
+
+      return (
+        <div className="max-w-2xl mx-auto bg-white rounded-lg shadow p-8">
+          <h2 className="text-2xl font-bold mb-2">Configurar MFA</h2>
+          <p className="text-gray-500 mb-6">Activa la autenticación en dos pasos con Google Authenticator</p>
+
+          {step === 1 && (
+            <div>
+              <p className="mb-4 text-sm">Al activar MFA, cada vez que inicies sesión necesitarás un código de 6 dígitos generado por tu app autenticadora.</p>
+              {error && <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded mb-3">{error}</div>}
+              <button onClick={generar} disabled={loading}
+                className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 rounded">
+                {loading ? 'Generando...' : 'Generar código QR'}
+              </button>
+            </div>
+          )}
+
+          {step === 2 && data && (
+            <div className="space-y-4">
+              <div className="text-center">
+                <p className="text-sm text-gray-600 mb-2">Escanea este QR con Google Authenticator:</p>
+                <img src={data.qr_base64} alt="QR MFA" className="mx-auto border rounded" />
+              </div>
+              <div className="bg-gray-50 p-3 rounded">
+                <p className="text-xs text-gray-500 mb-1">O ingresa este código manualmente:</p>
+                <code className="text-sm break-all font-mono">{data.secret}</code>
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Ingresa el código de 6 dígitos para confirmar:</label>
+                <input value={code} onChange={e => setCode(e.target.value.replace(/\D/g,''))}
+                  maxLength="6" placeholder="000000"
+                  className="w-full text-center text-2xl font-mono tracking-widest py-3 border-2 rounded" />
+              </div>
+              {error && <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded">{error}</div>}
+              <button onClick={activar} disabled={loading || code.length !== 6}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white py-2 rounded">
+                {loading ? 'Activando...' : 'Activar MFA'}
+              </button>
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="text-center py-8">
+              <div className="text-5xl mb-3">✓</div>
+              <h3 className="text-xl font-bold text-green-600">MFA activado correctamente</h3>
+              <p className="text-gray-500 mt-2">Tu cuenta ahora está protegida con dos factores</p>
+              <button onClick={onComplete}
+                className="mt-4 bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2 rounded">
+                Volver al dashboard
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ============================================================
+    // App principal
+    // ============================================================
+    function App() {
+      const { user, loading } = useAuth();
+      const [page, setPage] = useState('dashboard');
+      const [mfaLogin, setMfaLogin] = useState(null);
+
+      if (loading) return <div className="p-8 text-center text-gray-500">Cargando...</div>;
+
+      if (mfaLogin) {
+        return <MfaVerify
+          mfaToken={mfaLogin.token}
+          email={mfaLogin.email}
+          onCancel={() => setMfaLogin(null)}
+        />;
+      }
+
+      if (!user) {
+        return <Login onMfaRequired={(token, email) => setMfaLogin({ token, email })} />;
+      }
+
+      return (
+        <Layout page={page} setPage={setPage}>
+          {page === 'dashboard' && <Dashboard setPage={setPage} />}
+          {page === 'productos' && <Productos />}
+          {page === 'admin' && <Admin />}
+          {page === 'mfa-setup' && <MfaSetup onComplete={() => setPage('dashboard')} />}
+        </Layout>
+      );
+    }
+
+    // Mount
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<AuthProvider><App /></AuthProvider>);
+  </script>
+</body>
+</html>

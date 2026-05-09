@@ -1,0 +1,31 @@
+# Entorno virtual
+venv/
+.venv/
+
+# Variables sensibles
+.env
+*.env.local
+
+# Base de datos local
+*.db
+*.sqlite
+*.sqlite3
+instance/
+
+# Cache de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Logs
+*.log
+
+# Frontend (por si más adelante usas node)
+node_modules/
+dist/
